@@ -1,0 +1,11 @@
+name,url,username,password,note
+example.com,https://www.example.com/login,demo.user@example.com,password123,
+Fake Bank,https://bank.example.org,demo.user,Summer2024!,
+Game Forum,https://forum.example.net,w8eyzzz_demo,dragon1990,
+Mail (demo),https://mail.example.com,demo.user@example.com,Tr0ub4dor&3xK!,
+Shop (demo),https://shop.example.com,demo.user@example.com,Tr0ub4dor&3xK!,
+Cloud Notes,https://notes.example.io,demo.user,zesty-acorn-blimp-swore-tidal-mango-duct,
+Code Host,https://git.example.dev,nexus-demo,vQ7#pL2!xR9$mK4@wT6z,
+Router,http://192.168.0.1,admin,admin,
+Streaming,https://tv.example.com,demo.user@example.com,qwerty2019,
+Old Wi-Fi Note,,,,secure note without a password
