@@ -32,7 +32,7 @@ import urllib.request
 from dataclasses import dataclass, field, asdict
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __author__ = "w8eyzzz"
 
 HIBP_RANGE_URL = "https://api.pwnedpasswords.com/range/{prefix}"
@@ -40,6 +40,12 @@ USER_AGENT = "pass-audit/{} (+https://github.com/nexus-ygk/pass-audit)".format(_
 
 OFFLINE_GUESSES_PER_SEC = 10_000_000_000      # fast offline attack, 10B/s
 ONLINE_GUESSES_PER_SEC = 100 / 3600.0         # throttled online attack, 100/hr
+MAX_GUESS_BITS = 1000.0                        # 2**1024 overflows a float
+
+
+def guesses_for_bits(bits: float) -> float:
+    """Average guesses needed (half the space), capped so huge values never overflow."""
+    return max(2 ** min(bits, MAX_GUESS_BITS) / 2, 1.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -543,8 +549,54 @@ def score_from_bits(bits: float) -> int:
     return 4
 
 
-def analyze(password: str) -> StrengthReport:
-    """Estimate password strength. Purely local, nothing is sent anywhere."""
+def find_user_inputs(password: str, user_inputs: Iterable[str]) -> List[Match]:
+    """Spots the site name, username or other personal words inside the password.
+
+    These are the first things an attacker targeting *you* tries, so they cost
+    almost nothing (like zxcvbn's user_inputs).
+    """
+    words = sorted({w.lower() for w in user_inputs if w and len(w) >= 3}, key=len, reverse=True)
+    if not words:
+        return []
+    matches: List[Match] = []
+    lower, leet = password.lower(), unleet(password)
+    bits = math.log2(len(words) + 1) + 1.0
+    for word in words:
+        for haystack, leeted in ((lower, False), (leet, True)):
+            start = haystack.find(word)
+            while start != -1:
+                tok = password[start:start + len(word)]
+                matches.append(Match("leet personal info" if leeted else "personal info",
+                                     start, start + len(word), tok,
+                                     bits + _case_bits(tok) + (1.0 if leeted else 0.0)))
+                start = haystack.find(word, start + 1)
+    return matches
+
+
+_SPLIT_INPUT_RE = re.compile(r"[^0-9a-z]+")
+
+
+def context_words(*values: str) -> List[str]:
+    """Break site names, URLs and usernames into words worth checking for."""
+    stop = {"www", "com", "net", "org", "http", "https", "login", "mail", "app",
+            "demo", "the", "and", "example", "account", "user"}
+    words: List[str] = []
+    for value in values:
+        text = (value or "").lower()
+        if "@" in text:
+            text = text.split("@", 1)[0]          # email -> local part
+        for part in _SPLIT_INPUT_RE.split(text):
+            if len(part) >= 3 and part not in stop and not part.isdigit():
+                words.append(part)
+    return words
+
+
+def analyze(password: str, user_inputs: Iterable[str] = ()) -> StrengthReport:
+    """Estimate password strength. Purely local, nothing is sent anywhere.
+
+    ``user_inputs`` are personal words (site name, username) that make a
+    password easy to guess for someone targeting you.
+    """
     if not password:
         return StrengthReport(0, [], 1, 0.0, 0.0, 1.0, 0.0, 0.0, 0,
                               warnings=["Empty password."],
@@ -565,7 +617,7 @@ def analyze(password: str) -> StrengthReport:
         warnings.append("This is one of the ~200 most common passwords{}.".format(
             " (leetspeak does not help)" if key != whole_lower else ""))
         suggestions.append("Never use it anywhere. Generate a random passphrase instead.")
-        guesses = max(2 ** bits / 2, 1.0)
+        guesses = guesses_for_bits(bits)
         return StrengthReport(
             len(password), classes, pool, round(naive_bits, 1), round(bits, 1), guesses,
             guesses / OFFLINE_GUESSES_PER_SEC, guesses / ONLINE_GUESSES_PER_SEC, 0,
@@ -573,6 +625,7 @@ def analyze(password: str) -> StrengthReport:
             warnings=warnings, suggestions=suggestions)
 
     found: List[Match] = []
+    found += find_user_inputs(password, user_inputs)
     found += find_dictionary(password)
     found += find_keyboard_walks(password)
     found += find_sequences(password)
@@ -601,9 +654,11 @@ def analyze(password: str) -> StrengthReport:
     if len(chosen) > 1:
         bits += math.log2(len(chosen))       # attacker must also guess the order/structure
     bits = min(bits, naive_bits)
-    guesses = max(2 ** bits / 2, 1.0)
+    guesses = guesses_for_bits(bits)
 
     kinds = {m.kind for m in chosen}
+    if any("personal" in k for k in kinds):
+        warnings.append("Contains the site name, your username or other personal info.")
     if any("common" in k for k in kinds):
         warnings.append("Contains a very common password or word.")
     if any("leet" in k for k in kinds):
@@ -716,6 +771,12 @@ def detect_format(headers: Sequence[str]) -> Tuple[str, Dict[str, Optional[str]]
     keys = set(norm)
     if "login_password" in keys or "login_uri" in keys:
         fmt = "Bitwarden"
+    elif "httprealm" in keys or "formactionorigin" in keys or "timepasswordchanged" in keys:
+        fmt = "Firefox"
+    elif "group" in keys and "title" in keys:
+        fmt = "KeePass/KeePassXC"
+    elif "vault" in keys and ("createtime" in keys or "modifytime" in keys):
+        fmt = "Proton Pass"
     elif "grouping" in keys or "extra" in keys:
         fmt = "LastPass"
     elif "title" in keys or "otpauth" in keys or "archived" in keys:
@@ -737,6 +798,8 @@ class AuditEntry:
     breach_count: Optional[int]
     reused_count: int
     issues: List[str]
+    similar_count: int = 0
+    risk: int = 0
 
 
 def _site_label(name: str, url: str) -> str:
@@ -744,19 +807,55 @@ def _site_label(name: str, url: str) -> str:
         return name
     if url:
         host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", url.strip(), flags=re.I)
-        return host.split("/")[0] or url
+        host = re.split(r"[/?#]", host, maxsplit=1)[0]
+        # Never show "user:password@" credentials embedded in a URL.
+        host = host.rsplit("@", 1)[-1]
+        return host or "(unnamed)"
     return "(unnamed)"
 
 
+def similarity_key(password: str) -> Optional[str]:
+    """Digest of the password's "core": lowercase, de-leeted, letters only.
+
+    Summer2024! and summer2025 share a core, so changing only the digits or
+    symbols is flagged as a near-reuse. Returns None when the core is too
+    short to say anything useful.
+    """
+    # Trailing/leading digits and symbols ("2024!") are what people bump when
+    # forced to change a password; leetspeak inside the word is undone.
+    trimmed = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", password)
+    core = re.sub(r"[^a-z]", "", unleet(trimmed))
+    if len(core) < 4:
+        return None
+    return hashlib.sha256(("similar:" + core).encode("utf-8")).hexdigest()
+
+
+def risk_score(breaches: Optional[int], reused: int, similar: int, score: int,
+               personal: bool) -> int:
+    """0-100: how urgently this entry should be changed (higher = sooner)."""
+    risk = 0
+    if breaches:
+        risk += 50 + min(20, int(math.log10(breaches + 1) * 3))
+    if reused > 1:
+        risk += 15 + min(5, reused - 1)
+    elif similar > 1:
+        risk += 8
+    risk += (4 - score) * 3
+    if personal:
+        risk += 5
+    return min(risk, 100)
+
+
 def audit_csv(path: str, client: Optional[PwnedClient] = None,
-              weak_threshold: int = 2, progress: bool = False) -> Dict[str, object]:
+              weak_threshold: int = 2, progress: bool = False,
+              sort: str = "row") -> Dict[str, object]:
     """Audit a password-manager CSV export. Returns a dict with NO passwords in it."""
     with open(path, newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames:
             raise ValueError("CSV file has no header row")
         fmt, cols = detect_format(reader.fieldnames)
-        rows: List[Tuple[int, str, str, str]] = []
+        rows: List[Tuple[int, str, str, str, List[str]]] = []
         for i, rec in enumerate(reader, start=2):
             pw = (rec.get(cols["password"]) or "") if cols["password"] else ""
             if not pw:
@@ -764,18 +863,23 @@ def audit_csv(path: str, client: Optional[PwnedClient] = None,
             name = (rec.get(cols["name"]) or "").strip() if cols["name"] else ""
             url = (rec.get(cols["url"]) or "").strip() if cols["url"] else ""
             user = (rec.get(cols["username"]) or "").strip() if cols["username"] else ""
-            rows.append((i, _site_label(name, url), user, pw))
+            site = _site_label(name, url)
+            rows.append((i, site, user, pw, context_words(name, site, user)))
 
     # Reuse detection via in-memory digests (passwords are never stored elsewhere).
     digest_counts: Dict[str, int] = {}
-    for _, _, _, pw in rows:
+    similar_members: Dict[str, set] = {}
+    for _, _, _, pw, _ in rows:
         d = hashlib.sha256(pw.encode("utf-8")).hexdigest()
         digest_counts[d] = digest_counts.get(d, 0) + 1
+        key = similarity_key(pw)
+        if key:
+            similar_members.setdefault(key, set()).add(d)
 
     breach_cache: Dict[str, Optional[int]] = {}
     network_note = None
     unique = {}
-    for _, _, _, pw in rows:
+    for _, _, _, pw, _ in rows:
         unique.setdefault(hashlib.sha256(pw.encode("utf-8")).hexdigest(), pw)
     if client is not None and client.enabled:
         total = len(unique)
@@ -793,15 +897,19 @@ def audit_csv(path: str, client: Optional[PwnedClient] = None,
     else:
         network_note = "breach check skipped (--no-network)"
 
-    strength_cache: Dict[str, StrengthReport] = {d: analyze(pw) for d, pw in unique.items()}
     unique.clear()
 
     entries: List[AuditEntry] = []
-    for row, site, user, pw in rows:
+    for row, site, user, pw, context in rows:
         d = hashlib.sha256(pw.encode("utf-8")).hexdigest()
-        rep = strength_cache[d]
+        rep = analyze(pw, context)        # per row: the site/username differ
         breaches = breach_cache.get(d)
         reused = digest_counts[d]
+        key = similarity_key(pw)
+        # Other *different* passwords sharing this core (exact copies count as reuse).
+        similar_group = similar_members.get(key, set()) if key else set()
+        similar = sum(digest_counts[o] for o in similar_group) if len(similar_group) > 1 else 0
+        personal = any("personal" in str(p["kind"]) for p in rep.patterns)
         issues = []
         if breaches:
             issues.append("breached")
@@ -809,8 +917,18 @@ def audit_csv(path: str, client: Optional[PwnedClient] = None,
             issues.append("weak")
         if reused > 1:
             issues.append("reused")
-        entries.append(AuditEntry(row, site, user, rep.score, rep.label, breaches, reused, issues))
+        if similar > 1:
+            issues.append("similar")
+        if personal:
+            issues.append("personal")
+        entries.append(AuditEntry(row, site, user, rep.score, rep.label, breaches, reused, issues,
+                                  similar, risk_score(breaches, reused, similar, rep.score, personal)))
     rows.clear()
+
+    if sort == "risk":
+        entries.sort(key=lambda e: (-e.risk, e.row))
+    elif sort == "site":
+        entries.sort(key=lambda e: (e.site.lower(), e.row))
 
     summary = {
         "total": len(entries),
@@ -818,6 +936,8 @@ def audit_csv(path: str, client: Optional[PwnedClient] = None,
         "weak": sum(1 for e in entries if "weak" in e.issues),
         "reused": sum(1 for e in entries if "reused" in e.issues),
         "reuse_groups": sum(1 for v in digest_counts.values() if v > 1),
+        "similar": sum(1 for e in entries if "similar" in e.issues),
+        "personal": sum(1 for e in entries if "personal" in e.issues),
         "ok": sum(1 for e in entries if not e.issues),
     }
     return {"file": os.path.basename(path), "format": fmt, "summary": summary,
@@ -833,8 +953,8 @@ def render_audit_table(result: Dict[str, object]) -> str:
     out = []
     out.append(c("Pass Audit - {} ({} export)".format(result["file"], result["format"]), "bold"))
     out.append("")
-    hdr = "{:<4} {:<24} {:<26} {:<16} {:<12} {:<7} {}".format(
-        "Row", "Site", "Username", "Strength", "Breached", "Reused", "Issues")
+    hdr = "{:<4} {:<5} {:<24} {:<26} {:<16} {:<12} {:<7} {}".format(
+        "Row", "Risk", "Site", "Username", "Strength", "Breached", "Reused", "Issues")
     out.append(c(hdr, "bold"))
     out.append(c("-" * len(hdr), "dim"))
     for e in entries:  # type: ignore[union-attr]
@@ -850,20 +970,50 @@ def render_audit_table(result: Dict[str, object]) -> str:
         issues = ", ".join(e["issues"]) if e["issues"] else c("OK", "green")
         if e["issues"]:
             issues = c(issues, "red" if "breached" in e["issues"] else "yellow")
-        out.append("{:<4} {:<24} {:<26} {} {} {} {}".format(
-            e["row"], _trunc(e["site"], 24), _trunc(e["username"], 26), strength, br, reused, issues))
+        risk = c("{:<5}".format(e["risk"]), "red" if e["risk"] >= 50 else
+                 "yellow" if e["risk"] >= 15 else "green")
+        out.append("{:<4} {} {:<24} {:<26} {} {} {} {}".format(
+            e["row"], risk, _trunc(e["site"], 24), _trunc(e["username"], 26), strength, br, reused, issues))
     s = result["summary"]
     out.append("")
-    out.append("{} entries | {} | {} | {} ({} groups) | {}".format(
+    out.append("{} entries | {} | {} | {} ({} groups) | {} | {} | {}".format(
         s["total"],
         c("{} breached".format(s["breached"]), "red" if s["breached"] else "green"),
         c("{} weak".format(s["weak"]), "yellow" if s["weak"] else "green"),
         c("{} reused".format(s["reused"]), "yellow" if s["reused"] else "green"),
         s["reuse_groups"],
+        c("{} similar".format(s["similar"]), "yellow" if s["similar"] else "green"),
+        c("{} personal".format(s["personal"]), "yellow" if s["personal"] else "green"),
         c("{} OK".format(s["ok"]), "green")))
+    fix_first = [e for e in sorted(entries, key=lambda e: (-e["risk"], e["row"])) if e["issues"]][:3]
+    if fix_first:
+        out.append(c("Fix first: ", "bold") + ", ".join(
+            "{} (row {}, risk {})".format(_trunc(e["site"], 24), e["row"], e["risk"]) for e in fix_first))
     if result.get("network"):
         out.append(c("note: {}".format(result["network"]), "dim"))
     return "\n".join(out)
+
+
+def render_audit_markdown(result: Dict[str, object]) -> str:
+    """A shareable Markdown checklist. Contains no passwords."""
+    s = result["summary"]  # type: ignore[assignment]
+    out = ["# Pass Audit report: {} ({} export)".format(result["file"], result["format"]), "",
+           "Generated by Pass Audit v{}. **Contains no passwords.**".format(__version__), "",
+           "| Entries | Breached | Weak | Reused | Similar | Personal info | OK |",
+           "|---:|---:|---:|---:|---:|---:|---:|",
+           "| {total} | {breached} | {weak} | {reused} | {similar} | {personal} | {ok} |".format(**s),  # type: ignore[arg-type]
+           "", "## To change (highest risk first)", ""]
+    todo = [e for e in sorted(result["entries"], key=lambda e: (-e["risk"], e["row"]))  # type: ignore[arg-type]
+            if e["issues"]]
+    if not todo:
+        out.append("Nothing to change. Nice work.")
+    for e in todo:
+        user = " ({})".format(e["username"].replace("|", "/")) if e["username"] else ""
+        out.append("- [ ] **{}**{} - risk {}: {}".format(
+            e["site"].replace("|", "/"), user, e["risk"], ", ".join(e["issues"])))
+    if result.get("network"):
+        out += ["", "_Note: {}_".format(result["network"])]
+    return "\n".join(out) + "\n"
 
 
 DELETE_WARNING = (
@@ -930,7 +1080,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not password:
         print(c("No password entered.", "red"), file=sys.stderr)
         return 2
-    rep = analyze(password)
+    rep = analyze(password, context_words(*args.context))
     client = PwnedClient(enabled=not args.no_network)
     breach: Optional[int] = None
     net_error = None
@@ -971,7 +1121,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_strength(args: argparse.Namespace) -> int:
     password = read_secret(args.stdin)
-    rep = analyze(password)
+    rep = analyze(password, context_words(*args.context))
     del password
     if args.json:
         print(json.dumps(strength_json(rep), indent=2))
@@ -988,7 +1138,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     client = PwnedClient(enabled=not args.no_network)
     try:
         result = audit_csv(args.csv, client, weak_threshold=args.weak_threshold,
-                           progress=not args.json and sys.stderr.isatty())
+                           progress=not args.json and sys.stderr.isatty(), sort=args.sort)
     except (ValueError, csv.Error, UnicodeDecodeError) as exc:
         print(c("Could not read CSV: {}".format(exc), "red"), file=sys.stderr)
         return 2
@@ -998,10 +1148,20 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
     else:
         print(render_audit_table(result))
+    if args.markdown:
+        try:
+            with open(args.markdown, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(render_audit_markdown(result))
+        except OSError as exc:
+            print(c("Could not write report: {}".format(exc), "red"), file=sys.stderr)
+            return 2
+        print(c("Markdown checklist (no passwords) saved to {}".format(args.markdown), "dim"),
+              file=sys.stderr)
     print(file=sys.stderr)
     print(c(DELETE_WARNING.format(path=args.csv), "red", "bold"), file=sys.stderr)
     s = result["summary"]
-    return 1 if (s["breached"] or s["weak"] or s["reused"]) else 0  # type: ignore[index]
+    return 1 if (s["breached"] or s["weak"] or s["reused"] or s["similar"]  # type: ignore[index]
+                 or s["personal"]) else 0
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
@@ -1021,7 +1181,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     for s in out:
         print(c(s, "green", "bold"))
     print(c("~{:.0f} bits of entropy each | offline crack time: {}".format(
-        bits, human_time(2 ** bits / 2 / OFFLINE_GUESSES_PER_SEC)), "dim"), file=sys.stderr)
+        bits, human_time(guesses_for_bits(bits) / OFFLINE_GUESSES_PER_SEC)), "dim"), file=sys.stderr)
     return 0
 
 
@@ -1048,10 +1208,14 @@ def build_parser() -> argparse.ArgumentParser:
     pc = sub.add_parser("check", parents=[common], help="breach check (k-anonymity) + strength analysis")
     pc.add_argument("--stdin", action="store_true",
                     help="read the password from stdin instead of a hidden prompt")
+    pc.add_argument("--context", action="append", default=[], metavar="WORD",
+                    help="personal word to look for, e.g. the site or your username (repeatable)")
     pc.set_defaults(func=cmd_check)
 
     ps = sub.add_parser("strength", parents=[common], help="offline strength analysis only")
     ps.add_argument("--stdin", action="store_true", help="read the password from stdin")
+    ps.add_argument("--context", action="append", default=[], metavar="WORD",
+                    help="personal word to look for, e.g. the site or your username (repeatable)")
     ps.set_defaults(func=cmd_strength)
 
     pa = sub.add_parser("audit", parents=[common], help="audit a password-manager CSV export")
@@ -1059,6 +1223,10 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--only-issues", action="store_true", help="only list entries with problems")
     pa.add_argument("--weak-threshold", type=int, default=2, choices=range(0, 5), metavar="0-4",
                     help="scores at or below this are flagged weak (default 2)")
+    pa.add_argument("--sort", choices=("row", "risk", "site"), default="row",
+                    help="order of the table: CSV row (default), highest risk first, or site name")
+    pa.add_argument("--markdown", metavar="FILE",
+                    help="also save a Markdown to-do checklist of what to change (no passwords)")
     pa.set_defaults(func=cmd_audit)
 
     pg = sub.add_parser("generate", parents=[common], help="generate passwords or passphrases")

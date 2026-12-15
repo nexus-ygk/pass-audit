@@ -371,5 +371,91 @@ class TestCheckCommand(unittest.TestCase):
         self.assertNotIn("qwerty2019", out)
 
 
+class TestV11(unittest.TestCase):
+    """Fixes and features added in v1.1.0."""
+
+    def test_very_long_password_does_not_overflow(self):
+        pw = pa.generate_password(400)
+        rep = pa.analyze(pw)
+        self.assertEqual(rep.score, 4)
+        self.assertTrue(math.isfinite(rep.guesses))
+        self.assertEqual(pa.human_time(rep.offline_seconds), "longer than 1,000 centuries")
+        json.dumps(pa.strength_json(rep), allow_nan=False)   # valid JSON, no Infinity
+
+    def test_generate_long_password_cli(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = pa.main(["--no-color", "generate", "-l", "300"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out.getvalue().strip()), 300)
+
+    def test_url_credentials_never_shown(self):
+        self.assertEqual(pa._site_label("", "https://bob:" + "s3cret" + "@host.example/x"), "host.example")
+        self.assertEqual(pa._site_label("", "host.example?a=1"), "host.example")
+
+    def test_personal_info_detected(self):
+        plain = pa.analyze("Zq" + "githubrocks" + "88")
+        personal = pa.analyze("Zq" + "githubrocks" + "88", pa.context_words("GitHub", "github.com"))
+        self.assertLess(personal.entropy_bits, plain.entropy_bits)
+        self.assertTrue(any("personal" in p["kind"] for p in personal.patterns))
+        self.assertEqual(pa.context_words("alice.smith@mail.example"), ["alice", "smith"])
+
+    def test_similar_and_personal_in_audit(self):
+        path = write_csv([["Bank", "https://bank.example", "alice", "Summer" + "2024!"],
+                          ["Shop", "https://shop.example", "alice", "summer" + "2025"],
+                          ["Gitlab", "https://gitlab.example", "alice", "Gitlab" + "Rules!77x"],
+                          ["Notes", "https://notes.example", "alice", "vQ7#pL2!xR9$mK4@wT6z"]],
+                         ["name", "url", "username", "password"])
+        try:
+            res = pa.audit_csv(path, pa.PwnedClient(enabled=False), sort="risk")
+        finally:
+            os.remove(path)
+        by_site = {e["site"]: e for e in res["entries"]}
+        self.assertIn("similar", by_site["Bank"]["issues"])
+        self.assertIn("similar", by_site["Shop"]["issues"])
+        self.assertNotIn("reused", by_site["Bank"]["issues"])
+        self.assertIn("personal", by_site["Gitlab"]["issues"])
+        self.assertEqual(by_site["Notes"]["issues"], [])
+        self.assertEqual(res["summary"]["similar"], 2)
+        risks = [e["risk"] for e in res["entries"]]
+        self.assertEqual(risks, sorted(risks, reverse=True))
+        self.assertEqual(res["entries"][-1]["site"], "Notes")
+
+    def test_risk_score_orders_breached_first(self):
+        self.assertGreater(pa.risk_score(10, 1, 0, 4, False), pa.risk_score(None, 3, 0, 0, True))
+        self.assertEqual(pa.risk_score(None, 1, 0, 4, False), 0)
+        self.assertLessEqual(pa.risk_score(10 ** 9, 9, 9, 0, True), 100)
+
+    def test_markdown_report_has_no_passwords(self):
+        with open(SAMPLE, newline="") as fh:
+            secrets_in_file = [r["password"] for r in csv.DictReader(fh) if r["password"]]
+        fd, md = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = pa.main(["audit", SAMPLE, "--no-network", "--markdown", md])
+            self.assertEqual(rc, 1)
+            with open(md, encoding="utf-8") as fh:
+                text = fh.read()
+        finally:
+            os.remove(md)
+        self.assertIn("- [ ] **", text)
+        for pw in secrets_in_file:
+            if pw == "admin":
+                continue
+            self.assertNotIn(pw, text)
+
+    def test_more_formats(self):
+        cases = {
+            "Firefox": ["url", "username", "password", "httpRealm", "formActionOrigin", "guid",
+                        "timeCreated", "timeLastUsed", "timePasswordChanged"],
+            "KeePass/KeePassXC": ["Group", "Title", "Username", "Password", "URL", "Notes"],
+            "Proton Pass": ["type", "name", "url", "email", "username", "password", "note",
+                            "totp", "createTime", "modifyTime", "vault"],
+        }
+        for expected, headers in cases.items():
+            self.assertEqual(pa.detect_format(headers)[0], expected, headers)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

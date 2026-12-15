@@ -5,6 +5,8 @@ One file, Python standard library only, no install, no dependencies.
 
 by **w8eyzzz** · [github.com/nexus-ygk](https://github.com/nexus-ygk) · MIT License
 
+**Latest release: [v1.1.0](https://github.com/nexus-ygk/pass-audit/releases/latest)** · [What's new](CHANGELOG.md)
+
 ```
   ___               _          _ _ _
  | _ \__ _ ______  /_\ _  _ __| (_) |_
@@ -20,7 +22,7 @@ by **w8eyzzz** · [github.com/nexus-ygk](https://github.com/nexus-ygk) · MIT Li
 |------------|--------------|
 | `check`    | Checks one password against **Have I Been Pwned – Pwned Passwords** (≈ 1 billion breached passwords) using k-anonymity, then runs a full strength analysis. The password is read with `getpass`, so it's never echoed, never logged, and never written to disk. |
 | `strength` | Offline strength analysis only. Nothing leaves your machine. |
-| `audit`    | Audits a password-manager **CSV export** (Bitwarden, Chrome/Brave, 1Password, LastPass, auto-detected). Flags **breached**, **weak** and **reused** passwords per site. Never prints a password. Table or `--json` output. |
+| `audit`    | Audits a password-manager **CSV export** (Bitwarden, Chrome/Brave, Firefox, 1Password, LastPass, KeePass/KeePassXC, Proton Pass, auto-detected). Flags **breached**, **weak**, **reused**, **similar** (same password with only the digits/symbols changed) and **personal** (contains the site name or your username) passwords, gives each entry a **risk score** and tells you what to **fix first**. Never prints a password. Table, `--json`, or a Markdown to-do checklist. |
 | `generate` | Strong random passwords or diceware-style passphrases, built with Python's `secrets` module (a CSPRNG). |
 
 Strength analysis covers:
@@ -33,6 +35,7 @@ Strength analysis covers:
   - sequences (`abcd`, `1234`, `9876`, `aceg`)
   - repeats (`aaaa`, `abcabc`)
   - years and dates (`1999`, `2024`, `07/04/1990`)
+  - **personal info**: the site name or your username inside the password (`--context` for `check`/`strength`, automatic in `audit`)
 - estimated crack time for an **offline attack at 10 billion guesses/second** (a fast-hash GPU rig) and an **online attack at 100 guesses/hour** (a rate-limited login form)
 - a **score from 0 to 4** with warnings and concrete suggestions
 
@@ -58,6 +61,10 @@ The server can't tell which of those ~1,000 hashes (or none of them) you were ch
 In `audit` mode, each unique password is looked up once and prefixes are cached. Reuse is detected by comparing SHA-256 digests held in memory, so the tool never needs to keep or compare plaintext.
 
 `--no-network` turns off all network access. Breach columns then show `n/a` and everything else still works.
+
+## Download
+
+Get the newest version from **[Releases](https://github.com/nexus-ygk/pass-audit/releases/latest)**: download **Source code (zip)**, unzip it, open a terminal in the folder and run `python3 pass_audit.py --help`. Or clone it:
 
 ## Requirements
 
@@ -89,6 +96,7 @@ Global flags can go before or after the command. Colour turns off automatically 
 python3 pass_audit.py check          # hidden prompt
 python3 pass_audit.py check --json   # machine-readable
 python3 pass_audit.py --no-network check   # strength only, no API call
+python3 pass_audit.py check --context github --context w8eyzzz   # also look for these words
 ```
 
 `--stdin` reads the password from standard input, for scripting with a password manager CLI, e.g. `bw get password github | python3 pass_audit.py check --stdin`. Don't type a password into a shell command, because it ends up in your shell history.
@@ -130,7 +138,19 @@ python3 pass_audit.py audit export.csv
 python3 pass_audit.py audit export.csv --only-issues
 python3 pass_audit.py audit export.csv --json > report.json
 python3 pass_audit.py audit export.csv --no-network --weak-threshold 3
+python3 pass_audit.py audit export.csv --sort risk                 # most urgent first
+python3 pass_audit.py audit export.csv --markdown todo.md          # checklist, no passwords
 ```
+
+| Issue | Meaning |
+|---|---|
+| `breached` | Found in Have I Been Pwned. Change it first. |
+| `weak` | Strength score at or below `--weak-threshold` (default 2). |
+| `reused` | The exact same password is used on another entry. |
+| `similar` | A *different* password with the same core, e.g. `Summer2024!` and `summer2025`. Attackers try these variations. |
+| `personal` | Contains the site name or your username (e.g. `github123` on GitHub). |
+
+The **Risk** column (0-100) combines these: breaches weigh most, then reuse, similarity, weakness and personal info. `--sort risk` orders the table by it, and the table always ends with a **Fix first** line naming the three most urgent entries.
 
 3. **Delete the CSV right away.** It has every password in plain text. Pass Audit reminds you every time.
 
@@ -139,25 +159,26 @@ Example using the included `sample_export.csv` (fake data, live API):
 ```
 Pass Audit - sample_export.csv (Chrome/Brave export)
 
-Row  Site                     Username                   Strength         Breached     Reused  Issues
------------------------------------------------------------------------------------------------------
-2    example.com              demo.user@example.com      0 Very weak      2,266,677x   -       breached, weak
-3    Fake Bank                demo.user                  0 Very weak      3,664x       -       breached, weak
-4    Game Forum               w8eyzzz_demo               0 Very weak      9,125x       -       breached, weak
-5    Mail (demo)              demo.user@example.com      4 Very strong    no           x2      reused
-6    Shop (demo)              demo.user@example.com      4 Very strong    no           x2      reused
-7    Cloud Notes              demo.user                  4 Very strong    no           -       OK
-8    Code Host                nexus-demo                 4 Very strong    no           -       OK
-9    Router                   admin                      0 Very weak      42,267,808x  -       breached, weak
-10   Streaming                demo.user@example.com      0 Very weak      17,932x      -       breached, weak
+Row  Risk  Site                     Username                   Strength         Breached     Reused  Issues
+-----------------------------------------------------------------------------------------------------------
+2    81    example.com              demo.user@example.com      0 Very weak      2,266,677x   -       breached, weak
+3    72    Fake Bank                demo.user                  0 Very weak      3,664x       -       breached, weak
+4    73    Game Forum               w8eyzzz_demo               0 Very weak      9,125x       -       breached, weak
+5    16    Mail (demo)              demo.user@example.com      4 Very strong    no           x2      reused
+6    16    Shop (demo)              demo.user@example.com      4 Very strong    no           x2      reused
+7    0     Cloud Notes              demo.user                  4 Very strong    no           -       OK
+8    0     Code Host                nexus-demo                 4 Very strong    no           -       OK
+9    82    Router                   admin                      0 Very weak      42,267,808x  -       breached, weak
+10   74    Streaming                demo.user@example.com      0 Very weak      17,932x      -       breached, weak
 
-9 entries | 5 breached | 5 weak | 2 reused (1 groups) | 2 OK
+9 entries | 5 breached | 5 weak | 2 reused (1 groups) | 0 similar | 0 personal | 2 OK
+Fix first: Router (row 9, risk 82), example.com (row 2, risk 81), Streaming (row 10, risk 74)
 
 WARNING: 'sample_export.csv' contains ALL your passwords in plain text.
          Delete it now (and empty the trash) ...
 ```
 
-Rows without a password (secure notes, cards, identities) are skipped. JSON output has site, username, score, breach count, reuse count and issues for each entry, and **no password field**.
+Rows without a password (secure notes, cards, identities) are skipped. JSON output has site, username, score, breach count, reuse count, similar count, risk and issues for each entry, and **no password field**. Site names taken from URLs never include `user:password@` credentials embedded in the URL.
 
 Exit codes: `0` = no issues, `1` = something was flagged (handy in scripts and CI), `2` = input error.
 
@@ -206,7 +227,7 @@ It's an **estimate**, not a guarantee. A password made from your own personal de
 python3 -m unittest -v test_pass_audit
 ```
 
-43 tests, no network needed (the API is mocked). They cover hashing and k-anonymity, padding handling, pattern detection, scoring, CSV format detection, reuse and breach flagging, a check that no password ever appears in output, and the generators.
+51 tests, no network needed (the API is mocked). They cover hashing and k-anonymity, padding handling, pattern detection, scoring, CSV format detection, reuse and breach flagging, a check that no password ever appears in output, and the generators.
 
 ## Files
 
@@ -215,6 +236,7 @@ pass_audit.py        the tool (single file, stdlib only)
 test_pass_audit.py   unit tests (unittest, offline)
 sample_export.csv    fake Chrome/Brave-style export for demos
 README.md            this file
+CHANGELOG.md         release notes
 LICENSE              MIT
 .gitignore
 ```
